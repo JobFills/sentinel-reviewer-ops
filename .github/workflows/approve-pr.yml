@@ -1,0 +1,638 @@
+# .github/workflows/approve-pr.yml  (JobFills/sentinel-reviewer-ops)
+#
+# Fail-closed, commit-pinned APPROVE of a JobFills/jobfills-web pull request by the
+# jobfills-sentinel-reviewer GitHub App, authenticated with GitHub Actions OIDC
+# (Workload Federation). No private key, no static secrets, no checkout.
+#
+# Trust boundary: anyone who can dispatch this workflow on main can approve any
+# jobfills-web PR that passes the gates below. Restrict who can dispatch by
+# limiting write access on sentinel-reviewer-ops (see README.md).
+#
+# Sentinel audit revision (Dec 23, 2026): adds environment gate, base == main and
+# base.sha == current main head, a precise path classifier (hard-refuse
+# supabase/**, SQL, .github/**, deploy/backup tooling, config and keys; auth/
+# admin/account paths allowed only with sentinel_go_sha == live head),
+# expected-check assertions (check, test), stronger CI conclusions, and a
+# post-approval poll that FAILS if the review is dismissed or not counted.
+#
+# Public-repo revision (Dec 23, 2026): logs, summaries and errors print only the
+# PR number, SHAs and PASS/FAIL per gate with generic reason codes. set -x is off,
+# API responses and gh/jq errors are never echoed, and the classifier reports
+# counts per class only. The only trigger is workflow_dispatch.
+
+name: Sentinel approve PR
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number in JobFills/jobfills-web (positive integer)"
+        required: true
+        type: string
+      expected_head_sha:
+        description: "Exact 40-char lowercase hex head SHA that Sentinel reviewed"
+        required: true
+        type: string
+      expected_base_sha:
+        description: "Optional: exact 40-char lowercase hex SHA of main that Sentinel reviewed against (must equal current main head)"
+        required: false
+        type: string
+        default: ""
+      sentinel_go_sha:
+        description: "Required only if the PR touches auth/admin/account paths: the PR head SHA named in Sentinel's recorded GO (must equal the live head SHA)"
+        required: false
+        type: string
+        default: ""
+      review_note:
+        description: "Optional short audit note (<= 500 chars, no control characters)"
+        required: false
+        type: string
+        default: ""
+
+# Least privilege for GITHUB_TOKEN: nothing at workflow level.
+permissions: {}
+
+# Never run two approvals concurrently (avoids racing reviews on the same PR).
+concurrency:
+  group: sentinel-approve-pr
+  cancel-in-progress: false
+
+env:
+  TARGET_OWNER: JobFills
+  TARGET_REPO: jobfills-web
+  EXPECTED_APP_SLUG: jobfills-sentinel-reviewer
+  GH_HOST: github.com
+
+jobs:
+  approve:
+    name: Gate and approve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Deployment environment: restrict to branch main, add a wait timer, and add a
+    # required reviewer ONLY if that reviewer is a GitHub identity the shared bot
+    # connector (VoyagerTitan) cannot act as. The OIDC policy must pin
+    # environment = sentinel-approve, so a job without this environment cannot mint.
+    environment: sentinel-approve
+    permissions:
+      id-token: write   # only lets the job request an OIDC token; grants no repo access
+    steps:
+      - name: Fail-closed context guard (repo, main ref, workflow_dispatch)
+        shell: bash
+        env:
+          CTX_REPOSITORY: ${{ github.repository }}
+          CTX_REF: ${{ github.ref }}
+          CTX_EVENT: ${{ github.event_name }}
+          CTX_WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          # Public-repo log hygiene: never trace commands, never echo API data or
+          # gh/jq error text (it can quote private-repo content). Output is limited
+          # to PR number, SHAs, and PASS/FAIL per gate with a generic reason code.
+          set +x
+          set -euo pipefail
+          gate_fail() { echo "::error::FAIL gate=$1 reason=$2${3:+ $3}"; exit 1; }
+          gate_pass() { echo "PASS gate=$1${2:+ $2}"; }
+          safe_sha() { if [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$1"; else printf 'unavailable'; fi; }
+          api() { gh api "$@" 2>/dev/null; }
+          [ -z "${GH_TOKEN:-}" ] || echo "::add-mask::$GH_TOKEN"
+          fail=""
+          [ "$CTX_REPOSITORY" = "JobFills/sentinel-reviewer-ops" ] || fail="${fail:+$fail,}REPOSITORY_MISMATCH"
+          [ "$CTX_REF" = "refs/heads/main" ] || fail="${fail:+$fail,}REF_NOT_MAIN"
+          [ "$CTX_EVENT" = "workflow_dispatch" ] || fail="${fail:+$fail,}EVENT_NOT_WORKFLOW_DISPATCH"
+          [ "$CTX_WORKFLOW_REF" = "JobFills/sentinel-reviewer-ops/.github/workflows/approve-pr.yml@refs/heads/main" ] || fail="${fail:+$fail,}WORKFLOW_REF_MISMATCH"
+          [ -z "$fail" ] || gate_fail context "$fail"
+          gate_pass context
+
+      - name: Validate inputs (passed via env only)
+        id: inputs
+        shell: bash
+        env:
+          IN_PR_NUMBER: ${{ inputs.pr_number }}
+          IN_HEAD_SHA: ${{ inputs.expected_head_sha }}
+          IN_REVIEW_NOTE: ${{ inputs.review_note }}
+          IN_BASE_SHA: ${{ inputs.expected_base_sha }}
+          IN_SENTINEL_GO_SHA: ${{ inputs.sentinel_go_sha }}
+          VAR_CLIENT_ID: ${{ vars.SENTINEL_APP_CLIENT_ID }}
+        run: |
+          # Public-repo log hygiene: never trace commands, never echo API data or
+          # gh/jq error text (it can quote private-repo content). Output is limited
+          # to PR number, SHAs, and PASS/FAIL per gate with a generic reason code.
+          set +x
+          set -euo pipefail
+          gate_fail() { echo "::error::FAIL gate=$1 reason=$2${3:+ $3}"; exit 1; }
+          gate_pass() { echo "PASS gate=$1${2:+ $2}"; }
+          safe_sha() { if [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$1"; else printf 'unavailable'; fi; }
+          api() { gh api "$@" 2>/dev/null; }
+          [ -z "${GH_TOKEN:-}" ] || echo "::add-mask::$GH_TOKEN"
+          # Mask free-text and identifier inputs so they cannot surface in logs.
+          [ -z "$IN_REVIEW_NOTE" ] || echo "::add-mask::$IN_REVIEW_NOTE"
+          [ -z "$VAR_CLIENT_ID" ] || echo "::add-mask::$VAR_CLIENT_ID"
+          # No whitespace is removed: "1 9" must not become "19" (L2).
+          pr="$IN_PR_NUMBER"
+          sha="$IN_HEAD_SHA"
+          [[ "$pr" =~ ^[1-9][0-9]{0,6}$ ]] || gate_fail inputs PR_NUMBER_INVALID
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || gate_fail inputs HEAD_SHA_INVALID
+          base_in="$IN_BASE_SHA"
+          if [ -n "$base_in" ] && ! [[ "$base_in" =~ ^[0-9a-f]{40}$ ]]; then gate_fail inputs BASE_SHA_INVALID; fi
+          go_in="$IN_SENTINEL_GO_SHA"
+          if [ -n "$go_in" ] && ! [[ "$go_in" =~ ^[0-9a-f]{40}$ ]]; then gate_fail inputs GO_SHA_INVALID; fi
+          if [ -n "$go_in" ] && [ "$go_in" != "$sha" ]; then gate_fail inputs GO_SHA_MISMATCH "pr=$pr head=$(safe_sha "$sha")"; fi
+          [ "${#IN_REVIEW_NOTE}" -le 500 ] || gate_fail inputs REVIEW_NOTE_TOO_LONG
+          if LC_ALL=C grep -q '[[:cntrl:]]' <<< "$IN_REVIEW_NOTE"; then gate_fail inputs REVIEW_NOTE_CONTROL_CHARS; fi
+          [ -n "$VAR_CLIENT_ID" ] || gate_fail inputs CLIENT_ID_MISSING
+          [[ "$VAR_CLIENT_ID" =~ ^[A-Za-z0-9._-]{5,64}$ ]] || gate_fail inputs CLIENT_ID_FORMAT
+          echo "pr_number=$pr" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$base_in" >> "$GITHUB_OUTPUT"
+          echo "sentinel_go_sha=$go_in" >> "$GITHUB_OUTPUT"
+          gate_pass inputs "pr=$pr head=$sha"
+
+      # ------------------------------------------------------------- app token
+      # Workload Federation: omitting private-key makes the action exchange the
+      # job's OIDC token, identified by client-id. Pinned to v3.5.0 =
+      # commit acaece7d8da19e4b5d04e168913c70a76932682e.
+      # Token is scoped to jobfills-web only and to the listed permissions only.
+      # The action masks the token and revokes it in its post step
+      # (skip-token-revoke defaults to false).
+      - name: Mint least-privilege installation token (OIDC, no private key)
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.SENTINEL_APP_CLIENT_ID }}
+          owner: JobFills
+          repositories: jobfills-web
+          permission-pull-requests: write
+          permission-checks: read
+          permission-statuses: read
+          # Read-only. Needed for GET /repos/{o}/{r}/branches/main (current main head).
+          # Never request contents: write at runtime.
+          permission-contents: read
+          skip-token-revoke: false
+
+      - name: Verify token identity and repository scope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          # Public-repo log hygiene: never trace commands, never echo API data or
+          # gh/jq error text (it can quote private-repo content). Output is limited
+          # to PR number, SHAs, and PASS/FAIL per gate with a generic reason code.
+          set +x
+          set -euo pipefail
+          gate_fail() { echo "::error::FAIL gate=$1 reason=$2${3:+ $3}"; exit 1; }
+          gate_pass() { echo "PASS gate=$1${2:+ $2}"; }
+          safe_sha() { if [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$1"; else printf 'unavailable'; fi; }
+          api() { gh api "$@" 2>/dev/null; }
+          [ -z "${GH_TOKEN:-}" ] || echo "::add-mask::$GH_TOKEN"
+          [ "$APP_SLUG" = "$EXPECTED_APP_SLUG" ] || gate_fail token APP_SLUG_MISMATCH
+          repos="$(api --paginate /installation/repositories --jq '.repositories[].full_name' | sort)" || gate_fail token API_ERROR
+          [ "$repos" = "$TARGET_OWNER/$TARGET_REPO" ] || gate_fail token TOKEN_SCOPE_MISMATCH
+          gate_pass token
+
+      - name: Gate 1 - PR open, not draft, same-repo head, base main, base.sha == main head, head SHA matches
+        id: gate_pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.inputs.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          EXPECTED_BASE_SHA: ${{ steps.inputs.outputs.base_sha }}
+        run: |
+          # Public-repo log hygiene: never trace commands, never echo API data or
+          # gh/jq error text (it can quote private-repo content). Output is limited
+          # to PR number, SHAs, and PASS/FAIL per gate with a generic reason code.
+          set +x
+          set -euo pipefail
+          gate_fail() { echo "::error::FAIL gate=$1 reason=$2${3:+ $3}"; exit 1; }
+          gate_pass() { echo "PASS gate=$1${2:+ $2}"; }
+          safe_sha() { if [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$1"; else printf 'unavailable'; fi; }
+          api() { gh api "$@" 2>/dev/null; }
+          [ -z "${GH_TOKEN:-}" ] || echo "::add-mask::$GH_TOKEN"
+          tag="pr=$PR_NUMBER head=$(safe_sha "$HEAD_SHA")"
+          api "repos/$TARGET_OWNER/$TARGET_REPO/pulls/$PR_NUMBER" > pr.json || gate_fail gate1 API_ERROR "$tag"
+          jq -e 'type == "object"' pr.json > /dev/null 2>&1 || gate_fail gate1 API_RESPONSE_INVALID "$tag"
+          state="$(jq -r '.state // ""' pr.json)"
+          draft="$(jq -r '.draft | tostring' pr.json)"
+          merged="$(jq -r '.merged | tostring' pr.json)"
+          head_sha="$(jq -r '.head.sha // ""' pr.json)"
+          head_repo="$(jq -r '.head.repo.full_name // "null"' pr.json)"
+          base_repo="$(jq -r '.base.repo.full_name // "null"' pr.json)"
+          base_ref="$(jq -r '.base.ref // ""' pr.json)"
+          base_sha="$(jq -r '.base.sha // ""' pr.json)"
+          mergeable_state="$(jq -r '.mergeable_state // ""' pr.json)"
+          changed="$(jq -r '.changed_files // ""' pr.json)"
+          # Current head of main (needs contents: read on the runtime token).
+          main_sha="$(api "repos/$TARGET_OWNER/$TARGET_REPO/branches/main" --jq '.commit.sha')" || gate_fail gate1 API_ERROR "$tag"
+          fail=""
+          add() { fail="${fail:+$fail,}$1"; }
+          [ "$state" = "open" ] || add PR_NOT_OPEN
+          [ "$draft" = "false" ] || add PR_DRAFT
+          [ "$merged" = "false" ] || add PR_MERGED
+          [ "$head_sha" = "$HEAD_SHA" ] || add HEAD_SHA_MISMATCH
+          [ "$head_repo" = "$TARGET_OWNER/$TARGET_REPO" ] || add HEAD_REPO_NOT_TARGET
+          [ "$base_repo" = "$TARGET_OWNER/$TARGET_REPO" ] || add BASE_REPO_NOT_TARGET
+          [ "$base_ref" = "main" ] || add BASE_NOT_MAIN_STACKED
+          if ! [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]; then add MAIN_HEAD_UNREADABLE
+          elif [ "$base_sha" != "$main_sha" ]; then add BASE_SHA_STALE; fi
+          if [ -n "$EXPECTED_BASE_SHA" ] && [ "$base_sha" != "$EXPECTED_BASE_SHA" ]; then add BASE_SHA_NOT_EXPECTED; fi
+          case "$mergeable_state" in
+            behind) add MERGEABLE_BEHIND ;;
+            dirty) add MERGEABLE_DIRTY ;;
+          esac
+          if ! [[ "$changed" =~ ^[0-9]+$ ]] || [ "$changed" -lt 1 ]; then add CHANGED_FILES_INVALID
+          elif [ "$changed" -gt 3000 ]; then add CHANGED_FILES_OVER_API_CAP; fi
+          detail="$tag base=$(safe_sha "$base_sha") main=$(safe_sha "$main_sha")"
+          [ -z "$fail" ] || gate_fail gate1 "$fail" "$detail"
+          echo "changed_files=$changed" >> "$GITHUB_OUTPUT"
+          echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
+          gate_pass gate1 "$detail"
+
+      - name: Gate 2 - changed files (paginated) and path classifier
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.inputs.outputs.pr_number }}
+          EXPECTED_CHANGED: ${{ steps.gate_pr.outputs.changed_files }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          SENTINEL_GO_SHA: ${{ steps.inputs.outputs.sentinel_go_sha }}
+        run: |
+          # Public-repo log hygiene: never trace commands, never echo API data or
+          # gh/jq error text (it can quote private-repo content). Output is limited
+          # to PR number, SHAs, and PASS/FAIL per gate with a generic reason code.
+          set +x
+          set -euo pipefail
+          gate_fail() { echo "::error::FAIL gate=$1 reason=$2${3:+ $3}"; exit 1; }
+          gate_pass() { echo "PASS gate=$1${2:+ $2}"; }
+          safe_sha() { if [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$1"; else printf 'unavailable'; fi; }
+          api() { gh api "$@" 2>/dev/null; }
+          [ -z "${GH_TOKEN:-}" ] || echo "::add-mask::$GH_TOKEN"
+          tag="pr=$PR_NUMBER head=$(safe_sha "$HEAD_SHA")"
+          : > files.txt
+          page=1
+          while :; do
+            api "repos/$TARGET_OWNER/$TARGET_REPO/pulls/$PR_NUMBER/files?per_page=100&page=$page" > "files_page_$page.json" || gate_fail gate2 API_ERROR "$tag"
+            jq -e 'type == "array"' "files_page_$page.json" > /dev/null 2>&1 || gate_fail gate2 API_RESPONSE_INVALID "$tag"
+            n="$(jq 'length' "files_page_$page.json")"
+            jq -r '.[] | .filename, (.previous_filename // empty)' "files_page_$page.json" >> files.txt
+            [ "$n" -lt 100 ] && break
+            page=$((page + 1))
+            if [ "$page" -gt 40 ]; then gate_fail gate2 TOO_MANY_FILE_PAGES "$tag"; fi
+          done
+          count=0
+          for p in $(seq 1 "$page"); do count=$((count + $(jq 'length' "files_page_$p.json"))); done
+          [ "$count" -eq "$EXPECTED_CHANGED" ] || gate_fail gate2 FILE_COUNT_MISMATCH "$tag"
+          # ---- Path classifier (Sentinel audit H1, revised) ----------------------
+          # Classifies one repo path, case-insensitively, into:
+          #   hard = always refused, even when sentinel_go_sha matches
+          #   auth = auth/admin/account path; allowed ONLY when sentinel_go_sha
+          #          equals the PR's live head SHA
+          #   ok   = no path restriction
+          # Hard-refuse rules are evaluated first and always win.
+          # Matching is on whole path tokens (split on / _ . - and whitespace) or
+          # explicit path prefixes, never on loose substrings, so e.g.
+          # web/assets/tokens.css (design tokens) is not treated as a secret.
+          classify_path() {
+            local p="$1" lower base ext t tokens
+            CLS="ok"; REASON=""
+            case "$p" in
+              /* | *\\*) CLS="hard"; REASON="non-canonical path"; return 0 ;;
+            esac
+            if LC_ALL=C grep -q '[[:cntrl:]]' <<< "$p"; then CLS="hard"; REASON="control character in path"; return 0; fi
+            case "/$p/" in
+              *"/../"* | *"/./"* | *"//"* ) CLS="hard"; REASON="non-canonical path"; return 0 ;;
+            esac
+            lower="$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')"
+            base="${lower##*/}"
+            ext=""
+            case "$base" in *.*) ext="${base##*.}" ;; esac
+
+            # (a) supabase/** and any directory segment named supabase
+            case "/$lower" in
+              */supabase/*) CLS="hard"; REASON="supabase path (database/RLS/policies)" ;;
+            esac
+            # (b) SQL anywhere
+            case "$lower" in
+              *.sql | *.sql.* | *.psql) [ -n "$REASON" ] || REASON="SQL file"; CLS="hard" ;;
+            esac
+            # (c) .github/** (workflows, actions, templates, CODEOWNERS, dependabot)
+            case "$lower" in
+              .github | .github/*) [ -n "$REASON" ] || REASON="GitHub workflow/action/config change"; CLS="hard" ;;
+            esac
+            # (d) deploy and backup tooling
+            case "$lower" in
+              deploy/* | deployment/* | backup/* | backups/* | scripts/backup/* | scripts/backups/* | scripts/deploy/* | */deploy/* | */deployment/* | */backup/* | */backups/*)
+                [ -n "$REASON" ] || REASON="deploy/backup tooling"; CLS="hard" ;;
+            esac
+            case "$lower" in
+              scripts/*)
+                case "$base" in
+                  *deploy* | *backup* | *restore* | *rollback*) [ -n "$REASON" ] || REASON="deploy/backup script"; CLS="hard" ;;
+                esac ;;
+            esac
+            case "$base" in
+              deploy*.sh | deploy*.ps1 | deploy*.yml | deploy*.yaml | deploy*.py | *deploy*.sh | *deploy*.ps1)
+                [ -n "$REASON" ] || REASON="deploy script"; CLS="hard" ;;
+            esac
+            # (e) config files
+            case "$lower" in
+              web/assets/config*.js) [ -n "$REASON" ] || REASON="live site config"; CLS="hard" ;;
+            esac
+            case "$base" in
+              config.js | config.json | config.toml | config.php | config.yml | config.yaml | config.ts | config.mjs)
+                [ -n "$REASON" ] || REASON="config file"; CLS="hard" ;;
+              codeowners) [ -n "$REASON" ] || REASON="CODEOWNERS change"; CLS="hard" ;;
+              .htaccess | htaccess) [ -n "$REASON" ] || REASON="web server access-control config"; CLS="hard" ;;
+              .env | .env.* | *.env) [ -n "$REASON" ] || REASON="environment file"; CLS="hard" ;;
+              .npmrc | .netrc | .pgpass | dockerfile | docker-compose*.yml | docker-compose*.yaml | compose.yml | compose.yaml | *.tf | *.tfvars)
+                [ -n "$REASON" ] || REASON="infrastructure/credential config"; CLS="hard" ;;
+              *mail-config* | *notify-key* | *sync-key*)
+                [ -n "$REASON" ] || REASON="server credential config"; CLS="hard" ;;
+            esac
+            # (f) keys and secret material
+            case "$ext" in
+              pem | key | age | p12 | pfx | ppk | jks | keystore | asc | gpg | p8)
+                [ -n "$REASON" ] || REASON="key/secret material by extension"; CLS="hard" ;;
+            esac
+            case "$base" in
+              id_rsa* | id_ed25519* | id_ecdsa* | id_dsa*) [ -n "$REASON" ] || REASON="SSH private key name"; CLS="hard" ;;
+              *secret* | *credential* | *private*key* | *service*role*)
+                [ -n "$REASON" ] || REASON="secret/credential-named file"; CLS="hard" ;;
+            esac
+            case "/$lower/" in
+              */secret/* | */secrets/* | */credential/* | */credentials/* | */keys/* | */private/*)
+                [ -n "$REASON" ] || REASON="secret/credential directory"; CLS="hard" ;;
+            esac
+            [ "$CLS" = "hard" ] && return 0
+            # Supabase client library (auth/session handling lives in it). Evaluated only
+            # AFTER the hard-path check, so nothing under supabase/ (or any other hard
+            # path) can be downgraded to auth and overridden by sentinel_go_sha.
+            case "$base" in
+              supabase | supabase.js | supabase.ts | supabase.mjs) CLS="auth"; REASON="Supabase client library (auth/session)"; return 0 ;;
+            esac
+
+            # (g) auth/admin/account class (whole-token match)
+            tokens="$(printf '%s' "$lower" | tr '/_.: \t-' '\n')"
+            while IFS= read -r t; do
+              case "$t" in
+                auth | auths | authentication | authn | authz | authorization |                 admin | admins | account | accounts |                 signin | signup | signout | login | logout | logon |                 password | passwords | passwd | oauth | oidc | mfa | totp | 2fa |                 session | sessions | rls | otp | sso | aal2)
+                  CLS="auth"; REASON="auth/admin/account path (token '$t')"; return 0 ;;
+              esac
+            done <<< "$tokens"
+            case "$lower" in
+              *sign-in* | *sign_in* | *sign-up* | *sign_up* | *sign-out* | *sign_out* |               *log-in* | *log_in* | *log-out* | *log_out* | *magic-link* | *magic_link* |               *email-change* | *email_change*)
+                CLS="auth"; REASON="auth/admin/account path"; return 0 ;;
+            esac
+            return 0
+          }
+
+          # Counts per class only. File names and paths are never printed (public logs).
+          hard=0; auth_hits=0; ok_count=0; unknown=0
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            classify_path "$f"
+            case "$CLS" in
+              hard) hard=$((hard + 1)) ;;
+              auth) auth_hits=$((auth_hits + 1)) ;;
+              ok) ok_count=$((ok_count + 1)) ;;
+              *) unknown=$((unknown + 1)) ;;
+            esac
+          done < files.txt
+          counts="classes hard=$hard auth=$auth_hits ok=$ok_count"
+          [ "$unknown" -eq 0 ] || gate_fail gate2 CLASSIFIER_UNEXPECTED_CLASS "$tag $counts"
+          [ "$hard" -eq 0 ] || gate_fail gate2 HARD_REFUSED_PATH "$tag $counts"
+          if [ "$auth_hits" -gt 0 ]; then
+            live_head="$(api "repos/$TARGET_OWNER/$TARGET_REPO/pulls/$PR_NUMBER" --jq '.head.sha')" || gate_fail gate2 API_ERROR "$tag $counts"
+            [[ "$live_head" =~ ^[0-9a-f]{40}$ ]] || gate_fail gate2 LIVE_HEAD_UNREADABLE "$tag $counts"
+            [ "$live_head" = "$HEAD_SHA" ] || gate_fail gate2 HEAD_MOVED "pr=$PR_NUMBER head=$HEAD_SHA live=$live_head $counts"
+            [ -n "$SENTINEL_GO_SHA" ] || gate_fail gate2 AUTH_PATHS_WITHOUT_GO_SHA "$tag $counts"
+            [ "$SENTINEL_GO_SHA" = "$live_head" ] || gate_fail gate2 GO_SHA_NOT_LIVE_HEAD "$tag $counts"
+          fi
+          gate_pass gate2 "$tag $counts"
+
+      - name: Gate 3 - CI on expected head SHA (check runs + commit statuses, paginated)
+        id: gate_ci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+        run: |
+          # Public-repo log hygiene: never trace commands, never echo API data or
+          # gh/jq error text (it can quote private-repo content). Output is limited
+          # to PR number, SHAs, and PASS/FAIL per gate with a generic reason code.
+          set +x
+          set -euo pipefail
+          gate_fail() { echo "::error::FAIL gate=$1 reason=$2${3:+ $3}"; exit 1; }
+          gate_pass() { echo "PASS gate=$1${2:+ $2}"; }
+          safe_sha() { if [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$1"; else printf 'unavailable'; fi; }
+          api() { gh api "$@" 2>/dev/null; }
+          [ -z "${GH_TOKEN:-}" ] || echo "::add-mask::$GH_TOKEN"
+          tag="head=$(safe_sha "$HEAD_SHA")"
+          : > check_runs.jsonl
+          page=1
+          while :; do
+            api "repos/$TARGET_OWNER/$TARGET_REPO/commits/$HEAD_SHA/check-runs?per_page=100&page=$page&filter=latest" > "cr_$page.json" || gate_fail gate3 API_ERROR "$tag"
+            jq -e '.check_runs | type == "array"' "cr_$page.json" > /dev/null 2>&1 || gate_fail gate3 API_RESPONSE_INVALID "$tag"
+            jq -c '.check_runs[]' "cr_$page.json" >> check_runs.jsonl
+            n="$(jq '.check_runs | length' "cr_$page.json")"
+            [ "$n" -lt 100 ] && break
+            page=$((page + 1))
+            if [ "$page" -gt 20 ]; then gate_fail gate3 TOO_MANY_CHECK_PAGES "$tag"; fi
+          done
+          cr_count="$(wc -l < check_runs.jsonl | tr -d ' ')"
+          [ "$cr_count" -ge 1 ] || gate_fail gate3 NO_CHECK_RUNS "$tag"
+          # Only 'success' passes. Names of checks other than check/test are never printed.
+          bad_cr="$(jq -r 'select(.status != "completed" or (.conclusion // "") != "success") | .id' check_runs.jsonl | wc -l | tr -d ' ')"
+          [ "$bad_cr" -eq 0 ] || gate_fail gate3 CHECK_RUN_NOT_SUCCESS "$tag not_success=$bad_cr"
+          req=""
+          for want in check test; do
+            hits="$(jq -r --arg n "$want" 'select(.name == $n and (.app.slug // "") == "github-actions" and .status == "completed" and .conclusion == "success") | .id' check_runs.jsonl | wc -l | tr -d ' ')"
+            if [ "$hits" -lt 1 ]; then req="${req:+$req,}$want"; else echo "PASS gate=gate3 required_check=$want success_runs=$hits $tag"; fi
+          done
+          [ -z "$req" ] || gate_fail gate3 REQUIRED_CHECK_MISSING_OR_NOT_SUCCESS "$tag required=$req"
+
+          : > statuses.jsonl
+          page=1
+          while :; do
+            api "repos/$TARGET_OWNER/$TARGET_REPO/commits/$HEAD_SHA/statuses?per_page=100&page=$page" > "st_$page.json" || gate_fail gate3 API_ERROR "$tag"
+            jq -e 'type == "array"' "st_$page.json" > /dev/null 2>&1 || gate_fail gate3 API_RESPONSE_INVALID "$tag"
+            jq -c '.[]' "st_$page.json" >> statuses.jsonl
+            n="$(jq 'length' "st_$page.json")"
+            [ "$n" -lt 100 ] && break
+            page=$((page + 1))
+            if [ "$page" -gt 20 ]; then gate_fail gate3 TOO_MANY_STATUS_PAGES "$tag"; fi
+          done
+          st_count="$(wc -l < statuses.jsonl | tr -d ' ')"
+          if [ "$st_count" -gt 0 ]; then
+            bad_st="$(jq -s -r 'group_by(.context) | map(max_by(.id)) | .[] | select(.state != "success") | .id' statuses.jsonl | wc -l | tr -d ' ')"
+            [ "$bad_st" -eq 0 ] || gate_fail gate3 COMMIT_STATUS_NOT_SUCCESS "$tag"
+          fi
+          echo "check_runs=$cr_count" >> "$GITHUB_OUTPUT"
+          echo "statuses=$st_count" >> "$GITHUB_OUTPUT"
+          gate_pass gate3 "$tag check_runs=$cr_count"
+
+      - name: Re-verify head SHA, then post commit-pinned APPROVE
+        id: approve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.inputs.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          MAIN_SHA: ${{ steps.gate_pr.outputs.main_sha }}
+          IN_REVIEW_NOTE: ${{ inputs.review_note }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ACTOR: ${{ github.actor }}
+          RUN_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          CHECK_RUNS: ${{ steps.gate_ci.outputs.check_runs }}
+          STATUSES: ${{ steps.gate_ci.outputs.statuses }}
+        run: |
+          # Public-repo log hygiene: never trace commands, never echo API data or
+          # gh/jq error text (it can quote private-repo content). Output is limited
+          # to PR number, SHAs, and PASS/FAIL per gate with a generic reason code.
+          set +x
+          set -euo pipefail
+          gate_fail() { echo "::error::FAIL gate=$1 reason=$2${3:+ $3}"; exit 1; }
+          gate_pass() { echo "PASS gate=$1${2:+ $2}"; }
+          safe_sha() { if [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$1"; else printf 'unavailable'; fi; }
+          api() { gh api "$@" 2>/dev/null; }
+          [ -z "${GH_TOKEN:-}" ] || echo "::add-mask::$GH_TOKEN"
+          tag="pr=$PR_NUMBER head=$(safe_sha "$HEAD_SHA") main=$(safe_sha "$MAIN_SHA")"
+          now="$(api "repos/$TARGET_OWNER/$TARGET_REPO/pulls/$PR_NUMBER" --jq '.head.sha + " " + .state + " " + (.draft|tostring) + " " + .base.ref + " " + .base.sha')" || gate_fail approve API_ERROR "$tag"
+          [ "$now" = "$HEAD_SHA open false main $MAIN_SHA" ] || gate_fail approve PR_CHANGED_BEFORE_APPROVAL "$tag"
+          main_now="$(api "repos/$TARGET_OWNER/$TARGET_REPO/branches/main" --jq '.commit.sha')" || gate_fail approve API_ERROR "$tag"
+          [ "$main_now" = "$MAIN_SHA" ] || gate_fail approve MAIN_MOVED_DURING_RUN "pr=$PR_NUMBER main=$MAIN_SHA main_now=$(safe_sha "$main_now")"
+          body="$(printf '%s\n' \
+            "Sentinel automated approval (fail-closed gates passed)." \
+            "" \
+            "- Target: $TARGET_OWNER/$TARGET_REPO#$PR_NUMBER" \
+            "- Verified head SHA (commit_id): \`$HEAD_SHA\`" \
+            "- Verified base (main): \`$MAIN_SHA\`" \
+            "- Gates: open, not draft, same-repo head, path classifier clear (hard-refuse list; auth/admin/account paths only with sentinel_go_sha), base main at reviewed main head, $CHECK_RUNS check run(s) successful, $STATUSES commit status entr(ies) checked" \
+            "- Workflow run: $RUN_URL" \
+            "- Dispatched by: $RUN_ACTOR (triggering actor: $RUN_TRIGGERING_ACTOR)")"
+          if [ -n "$IN_REVIEW_NOTE" ]; then
+            body="$body"$'\n'"- Review note: $IN_REVIEW_NOTE"
+          fi
+          jq -n --arg sha "$HEAD_SHA" --arg body "$body" '{commit_id: $sha, event: "APPROVE", body: $body}' > review_req.json
+          api --method POST "repos/$TARGET_OWNER/$TARGET_REPO/pulls/$PR_NUMBER/reviews" --input review_req.json > review_resp.json || gate_fail approve REVIEW_POST_FAILED "$tag"
+          rid="$(jq -r '.id // ""' review_resp.json)"
+          rstate="$(jq -r '.state // ""' review_resp.json)"
+          rcommit="$(jq -r '.commit_id // ""' review_resp.json)"
+          ruser="$(jq -r '.user.login // ""' review_resp.json)"
+          fail=""
+          add() { fail="${fail:+$fail,}$1"; }
+          [ "$rstate" = "APPROVED" ] || add REVIEW_STATE_NOT_APPROVED
+          [ "$rcommit" = "$HEAD_SHA" ] || add REVIEW_COMMIT_MISMATCH
+          [[ "$rid" =~ ^[0-9]+$ ]] || add REVIEW_ID_INVALID
+          case "$ruser" in
+            "$EXPECTED_APP_SLUG"|"${EXPECTED_APP_SLUG}[bot]") ;;
+            *) add REVIEW_AUTHOR_UNEXPECTED ;;
+          esac
+          [ -z "$fail" ] || gate_fail approve "$fail" "$tag"
+          echo "review_id=$rid" >> "$GITHUB_OUTPUT"
+          gate_pass approve "$tag"
+
+      - name: Post-approval verification and summary (fails if dismissed or not counted)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.inputs.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          MAIN_SHA: ${{ steps.gate_pr.outputs.main_sha }}
+          REVIEW_ID: ${{ steps.approve.outputs.review_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # Public-repo log hygiene: never trace commands, never echo API data or
+          # gh/jq error text (it can quote private-repo content). Output is limited
+          # to PR number, SHAs, and PASS/FAIL per gate with a generic reason code.
+          set +x
+          set -euo pipefail
+          gate_fail() { echo "::error::FAIL gate=$1 reason=$2${3:+ $3}"; exit 1; }
+          gate_pass() { echo "PASS gate=$1${2:+ $2}"; }
+          safe_sha() { if [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$1"; else printf 'unavailable'; fi; }
+          api() { gh api "$@" 2>/dev/null; }
+          [ -z "${GH_TOKEN:-}" ] || echo "::add-mask::$GH_TOKEN"
+          tag="pr=$PR_NUMBER head=$(safe_sha "$HEAD_SHA") main=$(safe_sha "$MAIN_SHA")"
+          [[ "$REVIEW_ID" =~ ^[0-9]+$ ]] || gate_fail post REVIEW_ID_INVALID "$tag"
+
+          review_state() {
+            local page=1 n st=""
+            while :; do
+              api "repos/$TARGET_OWNER/$TARGET_REPO/pulls/$PR_NUMBER/reviews?per_page=100&page=$page" > "rv_$page.json" || { printf 'API_ERROR'; return 0; }
+              st="$(jq -r --argjson id "$REVIEW_ID" --arg sha "$HEAD_SHA" '[.[] | select(.id == $id and .commit_id == $sha) | .state] | first // empty' "rv_$page.json" 2>/dev/null)"
+              if [ -n "$st" ]; then printf '%s' "$st"; return 0; fi
+              n="$(jq 'length' "rv_$page.json" 2>/dev/null || echo 0)"
+              [ "$n" -lt 100 ] && break
+              page=$((page + 1))
+              if [ "$page" -gt 20 ]; then break; fi
+            done
+            printf 'NOT_FOUND'
+          }
+
+          # Poll ~60 s. Always FAIL if our review is DISMISSED, missing or not APPROVED.
+          rstate="NOT_FOUND"
+          for i in 1 2 3 4 5 6; do
+            sleep 10
+            rstate="$(review_state)"
+            case "$rstate" in
+              APPROVED) ;;
+              DISMISSED) gate_fail post REVIEW_MISSING_OR_DISMISSED "$tag poll=$i state=DISMISSED" ;;
+              NOT_FOUND) gate_fail post REVIEW_MISSING_OR_DISMISSED "$tag poll=$i state=NOT_FOUND" ;;
+              API_ERROR) gate_fail post API_ERROR "$tag poll=$i" ;;
+              *) gate_fail post REVIEW_MISSING_OR_DISMISSED "$tag poll=$i state=OTHER" ;;
+            esac
+          done
+          gate_pass post-poll "$tag review=APPROVED polls=6"
+
+          ms="unknown"; head_now=""; base_ref_now=""; base_sha_now=""
+          for i in 1 2 3 4 5 6; do
+            api "repos/$TARGET_OWNER/$TARGET_REPO/pulls/$PR_NUMBER" > pr_after.json || gate_fail post API_ERROR "$tag"
+            ms="$(jq -r '.mergeable_state // "unknown"' pr_after.json)"
+            head_now="$(jq -r '.head.sha // ""' pr_after.json)"
+            base_ref_now="$(jq -r '.base.ref // ""' pr_after.json)"
+            base_sha_now="$(jq -r '.base.sha // ""' pr_after.json)"
+            [ "$ms" != "unknown" ] && [ "$ms" != "null" ] && break
+            sleep 5
+          done
+          main_now="$(api "repos/$TARGET_OWNER/$TARGET_REPO/branches/main" --jq '.commit.sha')" || gate_fail post API_ERROR "$tag"
+          fail=""
+          add() { fail="${fail:+$fail,}$1"; }
+          [ "$head_now" = "$HEAD_SHA" ] || add HEAD_CHANGED_AFTER_APPROVAL
+          if [ "$base_ref_now" != "main" ] || [ "$base_sha_now" != "$MAIN_SHA" ] || [ "$main_now" != "$MAIN_SHA" ]; then add BASE_CHANGED_AFTER_APPROVAL; fi
+
+          # mergeable_state handling. 'blocked' fails only when the review requirement
+          # is still unmet (reviewDecision not APPROVED). If the reason cannot be
+          # determined, fail closed with BLOCKED_REASON_UNKNOWN.
+          rd="UNAVAILABLE"
+          warn=""
+          case "$ms" in
+            clean) ;;
+            unstable) warn="MERGEABLE_UNSTABLE" ;;
+            blocked)
+              jq -n --arg o "$TARGET_OWNER" --arg r "$TARGET_REPO" --argjson n "$PR_NUMBER"                 '{query: "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewDecision}}}", variables: {o:$o, r:$r, n:$n}}' > gql_req.json
+              if api graphql --input gql_req.json > gql_resp.json; then
+                rd="$(jq -r '.data.repository.pullRequest.reviewDecision // "NULL"' gql_resp.json 2>/dev/null || echo UNAVAILABLE)"
+                if jq -e '.errors' gql_resp.json > /dev/null 2>&1; then rd="UNAVAILABLE"; fi
+              fi
+              case "$rd" in
+                APPROVED) warn="BLOCKED_REVIEW_REQUIREMENT_MET" ;;
+                REVIEW_REQUIRED | CHANGES_REQUESTED) add REVIEW_RECORDED_PR_STILL_BLOCKED ;;
+                *) rd="UNAVAILABLE"; add BLOCKED_REASON_UNKNOWN ;;
+              esac ;;
+            *) add MERGEABLE_STATE_NOT_CLEAN ;;
+          esac
+
+          result=PASS; [ -z "$fail" ] || result=FAIL
+          {
+            echo "## Sentinel approval result"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| PR | #$PR_NUMBER |"
+            echo "| Head SHA | \`$(safe_sha "$HEAD_SHA")\` |"
+            echo "| Base (main) SHA | \`$(safe_sha "$MAIN_SHA")\` |"
+            echo "| Post-approval review check | APPROVED through 60 s poll |"
+            echo "| Result | $result${fail:+ ($fail)} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ -z "$fail" ] || gate_fail post "$fail" "$tag"
+          [ -z "$warn" ] || echo "::warning::gate=post note=$warn $tag"
+          gate_pass post "$tag"
